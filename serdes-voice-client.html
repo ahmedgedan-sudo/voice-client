@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SerDes Live Voice Client</title>
+  <style>
+    :root {
+      --bg: #070b19;
+      --panel: #0f172a;
+      --card: #162038;
+      --border: #2b3a67;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; display: flex; justify-content: center; }
+    .container { width: 100%; max-width: 760px; display: flex; flex-direction: column; gap: 16px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    h1 { margin: 0 0 6px; font-size: 1.3rem; color: #e0fbfc; }
+    p.sub { margin: 0; font-size: 0.85rem; color: var(--muted); }
+    label { display: block; font-size: 0.78rem; color: var(--muted); margin: 10px 0 4px; }
+    input, select { width: 100%; background: var(--card); border: 1px solid var(--border); color: var(--text); padding: 9px 10px; border-radius: 6px; font-size: 0.85rem; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+    button { background: #1d4ed8; color: #fff; border: none; padding: 10px 16px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 0.88rem; }
+    button:hover { background: #2563eb; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.recording { background: #b91c1c; }
+    .status { font-size: 0.82rem; color: var(--accent); margin-top: 10px; }
+    .error { font-size: 0.82rem; color: #f87171; margin-top: 10px; }
+    .output { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-top: 12px; white-space: pre-wrap; line-height: 1.5; font-size: 0.9rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>SerDes Layout Team — Live Voice Client</h1>
+      <p class="sub">Records from your microphone and sends audio to your Apps Script Web App <code>doPost</code> endpoint.</p>
+    </div>
+
+    <details class="card" open>
+      <summary style="cursor:pointer; color:var(--accent); font-weight:600; font-size:0.9rem;">Connection Settings</summary>
+      <label>Apps Script Web App /exec URL</label>
+      <input type="text" id="webAppUrl" placeholder="Paste your deployed Web App /exec URL">
+
+      <label>Shared Auth Token (EXTERNAL_AUTH_TOKEN)</label>
+      <input type="password" id="authToken" placeholder="Paste your shared token from Code.gs or Script Properties">
+
+      <label>Your Gemini API Key</label>
+      <input type="password" id="geminiKey" placeholder="Paste your Gemini API key (AIza...)">
+
+      <div class="row">
+        <button onclick="saveSettings()">Save Settings</button>
+        <span id="settingsMsg" class="status" style="margin-top:0;"></span>
+      </div>
+    </details>
+
+    <div class="card">
+      <div class="row" style="margin-top:0;">
+        <select id="langSelect" style="width:auto; min-width:150px;">
+          <option value="auto">Auto (AR/EN)</option>
+          <option value="ar">Arabic</option>
+          <option value="en">English</option>
+        </select>
+        <button id="recordBtn" onclick="toggleRecording()">Start Recording</button>
+      </div>
+      <div id="statusText" class="status"></div>
+      <div id="errorText" class="error"></div>
+      <div id="transcriptBox" class="output" style="display:none;"></div>
+      <div id="answerBox" class="output" style="display:none;"></div>
+    </div>
+  </div>
+
+  <script>
+    const KEY_URL = "serdes_voice_webapp_url";
+    const KEY_TOKEN = "serdes_voice_auth_token";
+    const KEY_API = "serdes_voice_gemini_key";
+    const sessionId = "voice_" + Date.now();
+
+    let mediaRecorder = null;
+    let mediaStream = null;
+    let audioChunks = [];
+    let isRecording = false;
+
+    window.onload = function() {
+      document.getElementById("webAppUrl").value = localStorage.getItem(KEY_URL) || "";
+      document.getElementById("authToken").value = localStorage.getItem(KEY_TOKEN) || "";
+      document.getElementById("geminiKey").value = localStorage.getItem(KEY_API) || "";
+    };
+
+    function saveSettings() {
+      localStorage.setItem(KEY_URL, document.getElementById("webAppUrl").value.trim());
+      localStorage.setItem(KEY_TOKEN, document.getElementById("authToken").value.trim());
+      localStorage.setItem(KEY_API, document.getElementById("geminiKey").value.trim());
+      document.getElementById("settingsMsg").innerText = "Saved in browser localStorage.";
+    }
+
+    async function postAction(action, payload) {
+      const url = document.getElementById("webAppUrl").value.trim();
+      const token = document.getElementById("authToken").value.trim();
+      if (!url || !token) {
+        throw new Error("Enter and save both the Web App /exec URL and Shared Auth Token first.");
+      }
+
+      // Use text/plain to avoid a CORS preflight OPTIONS request on Apps Script Web Apps
+      const res = await fetch(url, {
+        method: "POST",
+        redirect: "follow",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ action: action, token: token, payload: payload })
+      });
+
+      const json = await res.json();
+      if (!json.ok) {
+        throw new Error(json.error || "Apps Script returned an error.");
+      }
+      return json.data;
+    }
+
+    async function toggleRecording() {
+      const btn = document.getElementById("recordBtn");
+      const status = document.getElementById("statusText");
+      const errBox = document.getElementById("errorText");
+      errBox.innerText = "";
+
+      if (isRecording && mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+        return;
+      }
+
+      const apiKey = document.getElementById("geminiKey").value.trim();
+      if (!apiKey) {
+        errBox.innerText = "Enter your Gemini API Key first.";
+        return;
+      }
+
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioChunks = [];
+        const preferred = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+        const mime = preferred.find(t => MediaRecorder.isTypeSupported(t)) || "";
+        mediaRecorder = mime ? new MediaRecorder(mediaStream, { mimeType: mime }) : new MediaRecorder(mediaStream);
+
+        mediaRecorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) audioChunks.push(e.data);
+        };
+
+        mediaRecorder.onstop = async () => {
+          mediaStream.getTracks().forEach(t => t.stop());
+          isRecording = false;
+          btn.classList.remove("recording");
+          btn.disabled = true;
+          btn.innerText = "Processing...";
+
+          const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+          const reader = new FileReader();
+          reader.onloadend = async () => {
+            try {
+              const base64Data = String(reader.result || "").split(",")[1];
+              status.innerText = "Transcribing audio...";
+              const transRes = await postAction("transcribeVoice", {
+                apiKey: apiKey,
+                language: document.getElementById("langSelect").value,
+                audio: { mimeType: blob.type || "audio/webm", base64Data: base64Data }
+              });
+
+              const transcript = (transRes.transcript || "").trim();
+              const tBox = document.getElementById("transcriptBox");
+              tBox.style.display = "block";
+              tBox.innerText = "Transcript: " + transcript;
+
+              status.innerText = "Querying SerDes knowledge base...";
+              const askRes = await postAction("ask", {
+                apiKey: apiKey,
+                sessionId: sessionId,
+                question: transcript,
+                questionType: "layout",
+                agentMode: "floorplan"
+              });
+
+              const aBox = document.getElementById("answerBox");
+              aBox.style.display = "block";
+              aBox.innerText = askRes.answer || "not found.";
+              status.innerText = "Done (" + (askRes.latency || 0) + "s)";
+            } catch (err) {
+              errBox.innerText = err.message;
+              status.innerText = "";
+            } finally {
+              btn.disabled = false;
+              btn.innerText = "Start Recording";
+            }
+          };
+          reader.readAsDataURL(blob);
+        };
+
+        isRecording = true;
+        btn.classList.add("recording");
+        btn.innerText = "Stop Recording";
+        status.innerText = "Listening...";
+        mediaRecorder.start();
+      } catch (err) {
+        errBox.innerText = "Microphone error: " + err.message;
+      }
+    }
+  </script>
+</body>
+</html>
